@@ -249,9 +249,11 @@ export async function accessibility(cfg) {
     await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
     const r = await page.evaluate(() => axe.run(document, { resultTypes: ['violations'] }));
     const serious = r.violations.filter((v) => ['serious', 'critical'].includes(v.impact));
+    // name the exact elements (up to 3 per rule): where it is on the page and what axe says is wrong with it
+    const at = (n) => `\n  at ${[].concat(n.target).join(' ').slice(0, 110)} | ${String(n.html || '').replace(/\s+/g, ' ').slice(0, 90)} | ${String(n.failureSummary || '').split('\n').slice(1).map((s) => s.trim()).filter(Boolean).join(' ').slice(0, 260)}`;
     return [
       res('No serious/critical a11y violations', serious.length ? 'fail' : 'pass',
-        serious.slice(0, 6).map((v) => `${v.id} (${v.nodes.length}): ${v.help}`).join('\n')),
+        serious.slice(0, 6).map((v) => `${v.id} (${v.nodes.length}): ${v.help}${v.nodes.slice(0, 3).map(at).join('')}`).join('\n')),
       res('Minor/moderate a11y issues', r.violations.length > serious.length ? 'warn' : 'pass',
         `${r.violations.length - serious.length} rule(s)`),
     ];
@@ -286,11 +288,16 @@ export async function brokenLinks(cfg) {
     const check = async (l) => {
       if (isSocial(l)) { social.push(l); return; }   // Facebook, YouTube... refuse automated checks: not a broken link
       if (!cache.has(l)) cache.set(l, (async () => {
-        try {
-          let r = await ctx.request.head(l, { timeout: 8000, failOnStatusCode: false });
-          if (r.status() >= 400) r = await ctx.request.get(l, { timeout: 8000, failOnStatusCode: false });
-          return r.status() >= 400 && ![401, 403, 429, 999].includes(r.status()) ? `${r.status()} ${l}` : null;
-        } catch (e) { return `ERR ${l} (${e.message.slice(0, 40)})`; }
+        const probe = async (ms) => {
+          let r = await ctx.request.head(l, { timeout: ms, failOnStatusCode: false });
+          if (r.status() >= 400) r = await ctx.request.get(l, { timeout: ms, failOnStatusCode: false });
+          return r.status();
+        };
+        let st;
+        try { st = await probe(8000); }
+        catch { try { st = await probe(20000); }   // a slow link gets one more, longer try before it is called broken
+          catch (e) { return `ERR ${l} (${e.message.split('\n')[0].replace(/^apiRequestContext\.\w+: /, '').replace(/Timeout \d+ms exceeded\.?/i, 'no answer in time').slice(0, 90)})`; } }   // not the words "Timeout ...ms exceeded": runSuite would take a slow OTHER website for a failure of THIS site's network
+        return st >= 400 && ![401, 403, 429, 999].includes(st) ? `${st} ${l}` : null;
       })());
       const out = await cache.get(l); if (out) bad.push(out);
     };
